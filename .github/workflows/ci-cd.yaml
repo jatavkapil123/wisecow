@@ -222,6 +222,7 @@ jobs:
           helm upgrade --install cert-manager jetstack/cert-manager \
             --namespace cert-manager \
             --create-namespace \
+            --take-ownership \
             --set crds.enabled=true \
             --wait \
             --timeout=300s
