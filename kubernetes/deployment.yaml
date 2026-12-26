@@ -19,8 +19,9 @@ spec:
           image: ghcr.io/jatavkapil123/wisecow:latest
           imagePullPolicy: Always
           ports:
-            - containerPort: 4499
-              name: http
+            - name: http
+              containerPort: 4499
+              protocol: TCP
           resources:
             requests:
               cpu: 100m
