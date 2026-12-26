@@ -7,7 +7,7 @@ metadata:
   annotations:
     kubernetes.io/ingress.class: "gce"
     kubernetes.io/ingress.global-static-ip-name: "wisecow-ingress-ip"
-    networking.gke.io/managed-certificates: "wisecow-cert"
+    acme.cert-manager.io/http01-edit-in-place: "true"
 spec:
   rules:
     - host: wisecow.diis.tech
@@ -20,3 +20,7 @@ spec:
                 name: wisecow-service
                 port:
                   number: 4499
+  tls:
+    - hosts:
+        - wisecow.diis.tech
+      secretName: wisecow-tls
