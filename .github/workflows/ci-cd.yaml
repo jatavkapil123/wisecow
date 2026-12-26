@@ -125,7 +125,6 @@
 #           kubectl get managedcertificate -n wisecow
 
 
-
 name: Wisecow Complete CI/CD Pipeline
 
 on:
@@ -142,7 +141,6 @@ env:
   CLUSTER_NAME: wisecow-gke
   CLUSTER_LOCATION: asia-south1
   IMAGE_NAME: ghcr.io/jatavkapil123/wisecow
-  CERT_MANAGER_VERSION: v1.22.0
 
 jobs:
 
@@ -212,27 +210,33 @@ jobs:
           location: ${{ env.CLUSTER_LOCATION }}
           project_id: ${{ env.PROJECT_ID }}
 
-      # INSTALL CERT-MANAGER
-      - name: Install cert-manager
+      # VERIFY EXISTING CERT-MANAGER
+      - name: Verify cert-manager Installation
         run: |
-          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml
-
-      - name: Wait for cert-manager
-        run: |
-          kubectl rollout status deployment/cert-manager \
-            -n cert-manager --timeout=300s
-
-          kubectl rollout status deployment/cert-manager-cainjector \
-            -n cert-manager --timeout=300s
-
-          kubectl rollout status deployment/cert-manager-webhook \
-            -n cert-manager --timeout=300s
+          echo "Checking cert-manager CRDs..."
 
           kubectl wait \
             --for=condition=Established \
-            --timeout=180s \
             crd/clusterissuers.cert-manager.io \
-            crd/certificates.cert-manager.io
+            --timeout=120s
+
+          kubectl wait \
+            --for=condition=Established \
+            crd/certificates.cert-manager.io \
+            --timeout=120s
+
+          echo "Checking cert-manager deployments..."
+
+          kubectl rollout status deployment/cert-manager \
+            -n cert-manager --timeout=180s
+
+          kubectl rollout status deployment/cert-manager-cainjector \
+            -n cert-manager --timeout=180s
+
+          kubectl rollout status deployment/cert-manager-webhook \
+            -n cert-manager --timeout=180s
+
+          echo "cert-manager is ready!"
 
       # KUBERNETES NAMESPACE
       - name: Apply Namespace
@@ -248,6 +252,11 @@ jobs:
         run: |
           kubectl apply -f kubernetes/service.yaml
 
+      # APPLY UPDATED INGRESS FIRST
+      - name: Apply Ingress
+        run: |
+          kubectl apply -f kubernetes/ingress.yaml
+
       # REMOVE OLD GOOGLE MANAGED CERTIFICATE
       - name: Remove old ManagedCertificate
         run: |
@@ -259,18 +268,13 @@ jobs:
         run: |
           kubectl apply -f kubernetes/cluster-issuer.yaml
 
-      # WAIT FOR ISSUERS
-      - name: Verify ClusterIssuers
+      # WAIT FOR STAGING ISSUER
+      - name: Verify Staging ClusterIssuer
         run: |
           kubectl wait \
             --for=condition=Ready \
             clusterissuer/letsencrypt-staging \
             --timeout=180s
-
-      # GKE INGRESS CONFIGURATION
-      - name: Apply Ingress
-        run: |
-          kubectl apply -f kubernetes/ingress.yaml
 
       # REQUEST CERTIFICATE
       - name: Apply Certificate
@@ -307,7 +311,8 @@ jobs:
 
             kubectl describe certificate wisecow-certificate -n wisecow
             kubectl get certificaterequest,order,challenge -n wisecow
-            kubectl get pods -n wisecow
+            kubectl describe challenge -n wisecow || true
+            kubectl get events -n wisecow --sort-by=.lastTimestamp
 
             exit 1
           fi
