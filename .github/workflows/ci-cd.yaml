@@ -211,6 +211,25 @@ jobs:
           location: ${{ env.CLUSTER_LOCATION }}
           project_id: ${{ env.PROJECT_ID }}
 
+      # INSTALL CERT-MANAGER
+      - name: Install cert-manager
+        run: |
+          set -e
+
+          helm repo add jetstack https://charts.jetstack.io
+          helm repo update
+
+          helm upgrade --install cert-manager jetstack/cert-manager \
+            --namespace cert-manager \
+            --create-namespace \
+            --set crds.enabled=true \
+            --wait \
+            --timeout=300s
+
+          kubectl rollout status deployment/cert-manager -n cert-manager --timeout=300s
+          kubectl rollout status deployment/cert-manager-cainjector -n cert-manager --timeout=300s
+          kubectl rollout status deployment/cert-manager-webhook -n cert-manager --timeout=300s
+
       # DEPLOY APPLICATION
       - name: Deploy Wisecow
         run: |
@@ -248,10 +267,15 @@ jobs:
       # CHECK ISSUER STATUS
       - name: Verify Staging Issuer
         run: |
+          kubectl get pods -n cert-manager
+
           kubectl wait \
             --for=condition=Ready \
             clusterissuer/letsencrypt-staging \
-            --timeout=180s || {
+            --timeout=300s || {
+              kubectl get clusterissuer letsencrypt-staging -o yaml
+              kubectl get pods -n cert-manager
+              kubectl logs -n cert-manager deployment/cert-manager --tail=100
               kubectl describe clusterissuer letsencrypt-staging
               exit 1
             }
