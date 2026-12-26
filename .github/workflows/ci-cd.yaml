@@ -125,6 +125,7 @@
 #           kubectl get managedcertificate -n wisecow
 
 
+
 name: Wisecow Complete CI/CD Pipeline
 
 on:
@@ -236,6 +237,20 @@ jobs:
           kubectl rollout status deployment/cert-manager-webhook \
             -n cert-manager --timeout=180s
 
+          echo "Checking webhook CA bundles..."
+
+          MUTATING_CA=$(kubectl get mutatingwebhookconfiguration cert-manager-webhook \
+            -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+
+          VALIDATING_CA=$(kubectl get validatingwebhookconfiguration cert-manager-webhook \
+            -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+
+          if [ -z "$MUTATING_CA" ] || [ -z "$VALIDATING_CA" ]; then
+            echo "ERROR: cert-manager webhook CA bundle is empty!"
+            exit 1
+          fi
+
+          echo "Webhook CA bundles are populated."
           echo "cert-manager is ready!"
 
       # KUBERNETES NAMESPACE

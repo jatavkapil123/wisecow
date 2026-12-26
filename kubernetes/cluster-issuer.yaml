@@ -5,7 +5,7 @@ metadata:
   name: letsencrypt-staging
 spec:
   acme:
-    email: YOUR_EMAIL@example.com
+    email: YOUR_REAL_EMAIL
     server: https://acme-staging-v02.api.letsencrypt.org/directory
     privateKeySecretRef:
       name: letsencrypt-staging-account-key
@@ -13,6 +13,7 @@ spec:
       - http01:
           ingress:
             name: wisecow-ingress
+
 ---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -20,7 +21,7 @@ metadata:
   name: letsencrypt-prod
 spec:
   acme:
-    email: YOUR_EMAIL@example.com
+    email: kapiljatav4991@gmail.com
     server: https://acme-v02.api.letsencrypt.org/directory
     privateKeySecretRef:
       name: letsencrypt-prod-account-key
