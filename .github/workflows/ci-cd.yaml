@@ -204,6 +204,7 @@ jobs:
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.GKE_SERVICE_ACCOUNT }}
 
+      # GET GKE CREDENTIALS
       - name: Get GKE Credentials
         uses: google-github-actions/get-gke-credentials@v3
         with:
@@ -211,9 +212,11 @@ jobs:
           location: ${{ env.CLUSTER_LOCATION }}
           project_id: ${{ env.PROJECT_ID }}
 
-      # VERIFY EXISTING CERT-MANAGER
-      - name: Verify cert-manager Installation
+      # VERIFY AND REPAIR EXISTING CERT-MANAGER
+      - name: Verify and Repair cert-manager
         run: |
+          set -e
+
           echo "Checking cert-manager CRDs..."
 
           kubectl wait \
@@ -226,32 +229,106 @@ jobs:
             crd/certificates.cert-manager.io \
             --timeout=120s
 
-          echo "Checking cert-manager deployments..."
+          echo "Checking cert-manager namespace..."
+
+          kubectl get namespace cert-manager
+
+          echo "Waiting for cert-manager deployments..."
 
           kubectl rollout status deployment/cert-manager \
-            -n cert-manager --timeout=180s
-
-          kubectl rollout status deployment/cert-manager-cainjector \
             -n cert-manager --timeout=180s
 
           kubectl rollout status deployment/cert-manager-webhook \
             -n cert-manager --timeout=180s
 
-          echo "Checking webhook CA bundles..."
+          echo "Creating Cainjector leader-election permissions..."
 
-          MUTATING_CA=$(kubectl get mutatingwebhookconfiguration cert-manager-webhook \
-            -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+          kubectl create role cert-manager-cainjector-leader-election \
+            --namespace=cert-manager \
+            --verb=get,list,watch,create,update,patch \
+            --resource=leases.coordination.k8s.io \
+            --dry-run=client -o yaml | kubectl apply -f -
 
-          VALIDATING_CA=$(kubectl get validatingwebhookconfiguration cert-manager-webhook \
-            -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+          kubectl create rolebinding cert-manager-cainjector-leader-election \
+            --namespace=cert-manager \
+            --role=cert-manager-cainjector-leader-election \
+            --serviceaccount=cert-manager:cert-manager-cainjector \
+            --dry-run=client -o yaml | kubectl apply -f -
 
-          if [ -z "$MUTATING_CA" ] || [ -z "$VALIDATING_CA" ]; then
-            echo "ERROR: cert-manager webhook CA bundle is empty!"
+          echo "Checking Cainjector deployment arguments..."
+
+          CURRENT_ARGS=$(kubectl get deployment cert-manager-cainjector \
+            -n cert-manager -o json | jq -c '
+              .spec.template.spec.containers[]
+              | select(.name=="cert-manager-cainjector")
+              | (.args // [])
+              | map(select(startswith("--leader-election-namespace=") | not))
+              | . + ["--leader-election-namespace=cert-manager"]
+            ')
+
+          if [ -z "$CURRENT_ARGS" ] || [ "$CURRENT_ARGS" = "null" ]; then
+            echo "ERROR: Could not find cert-manager-cainjector container."
             exit 1
           fi
 
-          echo "Webhook CA bundles are populated."
-          echo "cert-manager is ready!"
+          PATCH=$(jq -n --argjson args "$CURRENT_ARGS" \
+            '{spec:{template:{spec:{containers:[{name:"cert-manager-cainjector",args:$args}]}}}}')
+
+          echo "Patching Cainjector leader-election namespace..."
+
+          kubectl patch deployment cert-manager-cainjector \
+            -n cert-manager \
+            --type=strategic \
+            --patch "$PATCH"
+
+          echo "Waiting for Cainjector rollout..."
+
+          kubectl rollout status deployment/cert-manager-cainjector \
+            -n cert-manager --timeout=240s
+
+          echo "Verifying Cainjector Lease permission..."
+
+          kubectl auth can-i create leases.coordination.k8s.io \
+            -n cert-manager \
+            --as=system:serviceaccount:cert-manager:cert-manager-cainjector
+
+          echo "Waiting for webhook CA injection..."
+
+          CA_READY=false
+
+          for i in $(seq 1 60); do
+
+            MUTATING_CA=$(kubectl get mutatingwebhookconfiguration cert-manager-webhook \
+              -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+
+            VALIDATING_CA=$(kubectl get validatingwebhookconfiguration cert-manager-webhook \
+              -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{end}')
+
+            if [ -n "$MUTATING_CA" ] && [ -n "$VALIDATING_CA" ]; then
+              echo "SUCCESS: Webhook CA bundles are populated."
+              CA_READY=true
+              break
+            fi
+
+            echo "Waiting for Cainjector... attempt $i/60"
+            sleep 5
+
+          done
+
+          if [ "$CA_READY" != "true" ]; then
+            echo "ERROR: Webhook CA bundle injection timed out."
+
+            kubectl logs deployment/cert-manager-cainjector \
+              -n cert-manager --tail=100 || true
+
+            kubectl get mutatingwebhookconfiguration cert-manager-webhook -o yaml || true
+
+            kubectl get validatingwebhookconfiguration cert-manager-webhook -o yaml || true
+
+            exit 1
+          fi
+
+          echo "cert-manager repair and verification completed!"
 
       # KUBERNETES NAMESPACE
       - name: Apply Namespace
@@ -263,11 +340,12 @@ jobs:
         run: |
           kubectl apply -f kubernetes/deployment.yaml
 
+      # APPLICATION SERVICE
       - name: Apply Service
         run: |
           kubectl apply -f kubernetes/service.yaml
 
-      # APPLY UPDATED INGRESS FIRST
+      # APPLY INGRESS
       - name: Apply Ingress
         run: |
           kubectl apply -f kubernetes/ingress.yaml
@@ -283,7 +361,7 @@ jobs:
         run: |
           kubectl apply -f kubernetes/cluster-issuer.yaml
 
-      # WAIT FOR STAGING ISSUER
+      # VERIFY STAGING ISSUER
       - name: Verify Staging ClusterIssuer
         run: |
           kubectl wait \
@@ -325,8 +403,11 @@ jobs:
             echo "Certificate issuance failed or timed out"
 
             kubectl describe certificate wisecow-certificate -n wisecow
+
             kubectl get certificaterequest,order,challenge -n wisecow
+
             kubectl describe challenge -n wisecow || true
+
             kubectl get events -n wisecow --sort-by=.lastTimestamp
 
             exit 1
