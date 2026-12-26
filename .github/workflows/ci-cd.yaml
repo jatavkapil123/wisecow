@@ -211,21 +211,12 @@ jobs:
           location: ${{ env.CLUSTER_LOCATION }}
           project_id: ${{ env.PROJECT_ID }}
 
-      # INSTALL CERT-MANAGER
-      - name: Install cert-manager
+      # CERT-MANAGER MUST BE INSTALLED ONCE BY A CLUSTER ADMIN
+      - name: Verify cert-manager
         run: |
           set -e
 
-          helm repo add jetstack https://charts.jetstack.io
-          helm repo update
-
-          helm upgrade --install cert-manager jetstack/cert-manager \
-            --namespace cert-manager \
-            --create-namespace \
-            --take-ownership \
-            --set crds.enabled=true \
-            --wait \
-            --timeout=300s
+          kubectl get crd certificates.cert-manager.io clusterissuers.cert-manager.io
 
           kubectl rollout status deployment/cert-manager -n cert-manager --timeout=300s
           kubectl rollout status deployment/cert-manager-cainjector -n cert-manager --timeout=300s
