@@ -212,6 +212,37 @@ jobs:
           project_id: ${{ env.PROJECT_ID }}
 
       # CERT-MANAGER MUST BE INSTALLED ONCE BY A CLUSTER ADMIN
+      - name: Configure cert-manager leader election
+        run: |
+          set -euo pipefail
+
+          kubectl create role cert-manager-leader-election \
+            --verb=get,create,update --resource=leases \
+            -n cert-manager --dry-run=client -o yaml |
+            kubectl apply -f -
+
+          for deployment in cert-manager cert-manager-cainjector; do
+            service_account=$(kubectl get deployment "$deployment" -n cert-manager \
+              -o jsonpath='{.spec.template.spec.serviceAccountName}')
+            kubectl create rolebinding "cert-manager-leader-election-$deployment" \
+              --role=cert-manager-leader-election \
+              --serviceaccount="cert-manager:${service_account:-default}" \
+              -n cert-manager --dry-run=client -o yaml |
+              kubectl apply -f -
+
+            args=$(kubectl get deployment "$deployment" -n cert-manager -o json |
+              jq -c --arg name "$deployment" '
+                [.spec.template.spec.containers[] | select(.name == $name)][0].args // []
+                | map(select(startswith("--leader-election-namespace=") | not))
+                + ["--leader-election-namespace=cert-manager"]
+              ')
+            patch=$(jq -cn --arg name "$deployment" --argjson args "$args" \
+              '{spec:{template:{spec:{containers:[{name:$name,args:$args}]}}}}')
+
+            kubectl patch deployment "$deployment" -n cert-manager \
+              --type=strategic --patch "$patch"
+          done
+
       - name: Verify cert-manager
         run: |
           set -e
