@@ -127,6 +127,7 @@
 
 
 
+
 name: Wisecow Complete CI/CD Pipeline
 
 on:
@@ -137,32 +138,32 @@ on:
 
 permissions:
   contents: read
+  packages: write
+  id-token: write
 
 env:
   PROJECT_ID: agent-ai-516616
   CLUSTER_NAME: wisecow-gke
   CLUSTER_LOCATION: asia-south1
+  NAMESPACE: wisecow
   IMAGE_NAME: ghcr.io/jatavkapil123/wisecow
 
 jobs:
 
   # JOB 1: BUILD AND PUSH IMAGE
-  build-and-push:
-    name: Build and Push to GHCR
+  build:
+    name: Build and Push Docker Image
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
-      packages: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Validate Shell Script
-        run: bash -n wisecow.sh
+        run: |
+          bash -n wisecow.sh
 
-      - name: Login to GHCR
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -178,133 +179,93 @@ jobs:
           context: .
           push: true
           tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ghcr.io/jatavkapil123/wisecow:latest
+            ghcr.io/jatavkapil123/wisecow:${{ github.sha }}
 
   # JOB 2: DEPLOY TO GKE
-  deploy-to-gke:
-    name: Deploy to GKE
+  deploy:
+    name: Deploy to Google Kubernetes Engine
     runs-on: ubuntu-latest
-    needs: build-and-push
-
-    permissions:
-      contents: read
-      id-token: write
+    needs: build
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # GCP AUTHENTICATION
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          project_id: ${{ env.PROJECT_ID }}
           workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
           service_account: ${{ secrets.GKE_SERVICE_ACCOUNT }}
 
-      # CONNECT TO GKE
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
       - name: Get GKE Credentials
-        uses: google-github-actions/get-gke-credentials@v3
+        uses: google-github-actions/get-gke-credentials@v2
         with:
           cluster_name: ${{ env.CLUSTER_NAME }}
           location: ${{ env.CLUSTER_LOCATION }}
           project_id: ${{ env.PROJECT_ID }}
 
-      # CERT-MANAGER MUST BE INSTALLED ONCE BY A CLUSTER ADMIN
-      - name: Verify cert-manager
+      - name: Apply Kubernetes Namespace
         run: |
-          set -e
-
-          kubectl get crd certificates.cert-manager.io clusterissuers.cert-manager.io
-
-          kubectl rollout status deployment/cert-manager -n cert-manager --timeout=300s
-          kubectl rollout status deployment/cert-manager-cainjector -n cert-manager --timeout=300s
-          kubectl rollout status deployment/cert-manager-webhook -n cert-manager --timeout=300s
-
-      # DEPLOY APPLICATION
-      - name: Deploy Wisecow
-        run: |
-          set -e
-
-          echo "Applying Kubernetes manifests..."
-
           kubectl apply -f kubernetes/namespace.yaml
-          kubectl apply -f kubernetes/deployment.yaml
+
+      - name: Apply Kubernetes Service
+        run: |
           kubectl apply -f kubernetes/service.yaml
+
+      - name: Apply Kubernetes Deployment
+        run: |
+          kubectl apply -f kubernetes/deployment.yaml
+
+      - name: Apply Kubernetes Ingress
+        run: |
           kubectl apply -f kubernetes/ingress.yaml
 
-          echo "Updating application image..."
-
+      - name: Update Application Image
+        run: |
           kubectl set image deployment/wisecow \
-            wisecow=${IMAGE_NAME}:sha-${GITHUB_SHA} \
-            -n wisecow
+            wisecow=${IMAGE_NAME}:${GITHUB_SHA} \
+            -n ${NAMESPACE}
 
-          echo "Waiting for deployment..."
-
+      - name: Verify Kubernetes Deployment
+        run: |
           kubectl rollout status deployment/wisecow \
-            -n wisecow --timeout=300s
+            -n ${NAMESPACE} \
+            --timeout=180s
 
-          echo "Deployment completed!"
+          kubectl get pods -n ${NAMESPACE}
+          kubectl get services -n ${NAMESPACE}
+          kubectl get ingress -n ${NAMESPACE}
 
-          kubectl get pods -n wisecow
-          kubectl get services -n wisecow
-          kubectl get ingress -n wisecow
-
-      # APPLY LET'S ENCRYPT ISSUERS
-      - name: Apply Let's Encrypt Issuers
+      - name: Verify HTTPS Application
         run: |
-          kubectl apply -f kubernetes/cluster-issuer.yaml
+          echo "Checking Wisecow HTTPS endpoint..."
 
-      # CHECK ISSUER STATUS
-      - name: Verify Staging Issuer
+          for i in {1..12}; do
+            if curl -fsS \
+              --connect-timeout 10 \
+              https://wisecow.diis.tech/ \
+              -o /dev/null; then
+
+              echo "SUCCESS: Wisecow HTTPS is working!"
+              exit 0
+            fi
+
+            echo "Attempt $i failed. Retrying..."
+            sleep 10
+          done
+
+          echo "ERROR: HTTPS health check failed!"
+          exit 1
+
+      - name: Deployment Summary
+        if: success()
         run: |
-          kubectl get pods -n cert-manager
-
-          kubectl wait \
-            --for=condition=Ready \
-            clusterissuer/letsencrypt-staging \
-            --timeout=300s || {
-              kubectl get clusterissuer letsencrypt-staging -o yaml
-              kubectl get pods -n cert-manager
-              kubectl logs -n cert-manager deployment/cert-manager --tail=100
-              kubectl describe clusterissuer letsencrypt-staging
-              exit 1
-            }
-
-      # APPLY TLS CERTIFICATE
-      - name: Apply Certificate
-        run: |
-          kubectl apply -f kubernetes/certificate.yaml
-
-      # VERIFY CERTIFICATE
-      - name: Verify Certificate
-        run: |
-          if ! kubectl wait \
-            --for=condition=Ready \
-            certificate/wisecow-certificate \
-            -n wisecow \
-            --timeout=900s; then
-
-            echo "Certificate issuance failed"
-
-            kubectl describe certificate wisecow-certificate -n wisecow
-            kubectl get certificaterequest,order,challenge -n wisecow
-            kubectl describe challenge -n wisecow || true
-            kubectl get events -n wisecow --sort-by=.lastTimestamp
-
-            exit 1
-          fi
-
-          kubectl get certificate -n wisecow
-          kubectl get secret wisecow-tls -n wisecow
-
-      # HTTPS TEST
-      - name: Test HTTPS
-        run: |
-          curl --retry 10 \
-            --retry-delay 15 \
-            --retry-connrefused \
-            -kfsS https://wisecow.diis.tech/
-
-          echo "HTTPS connectivity test completed!"
+          echo "Wisecow deployment successful!"
+          echo "Image: ${IMAGE_NAME}:${GITHUB_SHA}"
+          echo "Namespace: ${NAMESPACE}"
+          echo "Cluster: ${CLUSTER_NAME}"
+          echo "URL: https://wisecow.diis.tech"
